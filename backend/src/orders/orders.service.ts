@@ -1,203 +1,125 @@
-import { Injectable, BadRequestException, InternalServerErrorException } from '@nestjs/common';
 import {
-  Client,
-  Environment,
-  LogLevel,
-  OrdersController,
-  CheckoutPaymentIntent,
-  PatchOp,
-  Order,
-} from '@paypal/paypal-server-sdk';
-import { CreateOrderDto } from './dto/create-order.dto';
-import { UpdateOrderDto, PatchOperationDto } from './dto/update-order.dto';
-import { AuthorizeOrderDto } from './dto/authorize-order.dto';
-import { OrderResponse } from './interfaces/order.interface';
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { randomUUID } from 'crypto';
+import {
+  CreateOrderDto,
+  UpdateOrderDto,
+  OrderStatus,
+} from './dto/order.dto';
+import { Order, buildOrder } from './interfaces/order.interface';
 
 @Injectable()
 export class OrdersService {
-  private ordersController: OrdersController;
-  private client: Client;
+  private readonly orders = new Map<string, Order>();
 
-  constructor() {
-    // Initialize PayPal client
-    // In production, these should come from environment variables
-    const clientId = process.env.PAYPAL_CLIENT_ID || 'YOUR_CLIENT_ID';
-    const clientSecret = process.env.PAYPAL_CLIENT_SECRET || 'YOUR_CLIENT_SECRET';
-    const environment = process.env.PAYPAL_ENVIRONMENT === 'production' 
-      ? Environment.Production 
-      : Environment.Sandbox;
+  create(payload: CreateOrderDto): Order {
+    this.ensureCreatePayload(payload);
 
-    this.client = new Client({
-      clientCredentialsAuthCredentials: {
-        oAuthClientId: clientId,
-        oAuthClientSecret: clientSecret,
-      },
-      timeout: 0,
-      environment: environment,
-      logging: {
-        logLevel: LogLevel.Info,
-        logRequest: {
-          logBody: true,
-        },
-        logResponse: {
-          logHeaders: true,
-        },
-      },
-    });
+    const id = `ORDER-${randomUUID()}`;
+    const order = buildOrder(id, payload);
 
-    this.ordersController = new OrdersController(this.client);
+    this.orders.set(id, order);
+    return order;
   }
 
-  async createOrder(createOrderDto: CreateOrderDto): Promise<OrderResponse> {
-    try {
-      const request = {
-        body: {
-          intent: createOrderDto.intent === 'AUTHORIZE' 
-            ? CheckoutPaymentIntent.Authorize 
-            : CheckoutPaymentIntent.Capture,
-          purchaseUnits: createOrderDto.purchaseUnits.map((unit) => ({
-            referenceId: unit.referenceId || 'default',
-            amount: {
-              currencyCode: unit.amount.currencyCode,
-              value: unit.amount.value,
-            },
-            items: unit.items?.map((item) => ({
-              name: item.name,
-              unitAmount: {
-                currencyCode: item.unitAmount.currencyCode,
-                value: item.unitAmount.value,
-              },
-              quantity: item.quantity,
-            })),
-          })),
-          applicationContext: createOrderDto.applicationContext ? {
-            returnUrl: createOrderDto.applicationContext.returnUrl,
-            cancelUrl: createOrderDto.applicationContext.cancelUrl,
-            brandName: createOrderDto.applicationContext.brandName,
-            locale: createOrderDto.applicationContext.locale,
-            landingPage: createOrderDto.applicationContext.landingPage as any,
-            shippingPreference: createOrderDto.applicationContext.shippingPreference as any,
-            userAction: createOrderDto.applicationContext.userAction as any,
-          } : undefined,
-        },
-        prefer: 'return=representation',
-      };
+  findAll(): Order[] {
+    return Array.from(this.orders.values());
+  }
 
-      const response = await this.ordersController.createOrder(request);
-      return response.result as unknown as OrderResponse;
-    } catch (error: any) {
-      if (error.statusCode) {
+  findOne(id: string): Order {
+    const order = this.orders.get(id);
+    if (!order) {
+      throw new NotFoundException(`Order ${id} was not found`);
+    }
+
+    return order;
+  }
+
+  update(id: string, payload: UpdateOrderDto): Order {
+    const order = this.findOne(id);
+    this.ensureUpdatableStatus(order.status);
+
+    if (payload.status) {
+      this.ensureUpdatableStatus(payload.status);
+      order.status = payload.status;
+    }
+
+    if (payload.purchase_units) {
+      if (!payload.purchase_units.length) {
+        throw new BadRequestException('purchase_units cannot be empty');
+      }
+      order.purchase_units = payload.purchase_units;
+    }
+
+    if (payload.shipping) {
+      if (!order.purchase_units.length) {
         throw new BadRequestException(
-          `PayPal API Error: ${error.statusCode} - ${JSON.stringify(error.body)}`
+          'An order must contain purchase_units before adding shipping',
         );
       }
-      throw new InternalServerErrorException(
-        `Failed to create order: ${error.message}`
+      order.purchase_units = order.purchase_units.map((unit, index) =>
+        index === 0 ? { ...unit, shipping: payload.shipping } : unit,
+      );
+    }
+
+    if (payload.application_context) {
+      order.application_context = {
+        ...order.application_context,
+        ...payload.application_context,
+      };
+    }
+
+    order.update_time = new Date().toISOString();
+    return order;
+  }
+
+  authorize(id: string): Order {
+    const order = this.findOne(id);
+    if (order.status === 'AUTHORIZED') {
+      return order;
+    }
+
+    const canAuthorize =
+      order.status === 'APPROVED' ||
+      (order.status === 'CREATED' && !!order.payment_source);
+
+    if (!canAuthorize) {
+      throw new BadRequestException(
+        'Order must be approved by the buyer or include a valid payment source before authorization',
+      );
+    }
+
+    order.status = 'AUTHORIZED';
+    order.authorization_id = `AUTH-${randomUUID()}`;
+    order.authorization_time = new Date().toISOString();
+    order.update_time = order.authorization_time;
+
+    return order;
+  }
+
+  private ensureCreatePayload(payload: CreateOrderDto) {
+    if (!payload.purchase_units?.length) {
+      throw new BadRequestException('purchase_units are required');
+    }
+
+    if (
+      !payload.application_context?.return_url ||
+      !payload.application_context?.cancel_url
+    ) {
+      throw new BadRequestException(
+        'Both return_url and cancel_url are required in application_context',
       );
     }
   }
 
-  async updateOrder(orderId: string, updateOrderDto: UpdateOrderDto): Promise<void> {
-    try {
-      // Convert our DTO format to PayPal's patch format
-      const patchOperations = updateOrderDto.operations.map((op: PatchOperationDto) => {
-        const patchOp: any = {
-          op: this.mapPatchOp(op.op),
-          path: op.path,
-        };
-
-        if (op.value !== undefined) {
-          patchOp.value = op.value;
-        }
-        if (op.from) {
-          patchOp.from = op.from;
-        }
-
-        return patchOp;
-      });
-
-      const request = {
-        id: orderId,
-        body: patchOperations,
-      };
-
-      await this.ordersController.patchOrder(request);
-    } catch (error: any) {
-      if (error.statusCode) {
-        throw new BadRequestException(
-          `PayPal API Error: ${error.statusCode} - ${JSON.stringify(error.body)}`
-        );
-      }
-      throw new InternalServerErrorException(
-        `Failed to update order: ${error.message}`
+  private ensureUpdatableStatus(status: OrderStatus) {
+    if (!['CREATED', 'APPROVED'].includes(status)) {
+      throw new BadRequestException(
+        `Order in status ${status} cannot be updated`,
       );
-    }
-  }
-
-  async authorizeOrder(orderId: string, authorizeOrderDto?: AuthorizeOrderDto): Promise<OrderResponse> {
-    try {
-      const request: any = {
-        id: orderId,
-        prefer: 'return=representation',
-      };
-
-      // If payment source is provided, include it in the request
-      if (authorizeOrderDto?.paymentSource) {
-        request.body = {
-          paymentSource: authorizeOrderDto.paymentSource,
-        };
-      }
-
-      const response = await this.ordersController.authorizeOrder(request);
-      return response.result as unknown as OrderResponse;
-    } catch (error: any) {
-      if (error.statusCode) {
-        throw new BadRequestException(
-          `PayPal API Error: ${error.statusCode} - ${JSON.stringify(error.body)}`
-        );
-      }
-      throw new InternalServerErrorException(
-        `Failed to authorize order: ${error.message}`
-      );
-    }
-  }
-
-  async getOrder(orderId: string): Promise<OrderResponse> {
-    try {
-      const request = {
-        id: orderId,
-      };
-
-      const response = await this.ordersController.getOrder(request);
-      return response.result as unknown as OrderResponse;
-    } catch (error: any) {
-      if (error.statusCode) {
-        throw new BadRequestException(
-          `PayPal API Error: ${error.statusCode} - ${JSON.stringify(error.body)}`
-        );
-      }
-      throw new InternalServerErrorException(
-        `Failed to get order: ${error.message}`
-      );
-    }
-  }
-
-  private mapPatchOp(op: string): PatchOp {
-    switch (op) {
-      case 'add':
-        return PatchOp.Add;
-      case 'remove':
-        return PatchOp.Remove;
-      case 'replace':
-        return PatchOp.Replace;
-      case 'move':
-        return PatchOp.Move;
-      case 'copy':
-        return PatchOp.Copy;
-      case 'test':
-        return PatchOp.Test;
-      default:
-        return PatchOp.Replace;
     }
   }
 }
